@@ -204,7 +204,7 @@ dev->ops->get_caps(dev, &caps);
 
 若宿主已有外部原生设备上下文，可通过 `X3dDeviceConfig` 注入：
 - **Metal**：将 `(__bridge void *)mtl_device` 赋给 `cfg.native_device`。
-- **EGL/GLES 或 GLX**：可传入宿主 `native_display` 与 `native_window`；留 `NULL` 时自动创建无头离屏硬件上下文。
+- **EGL（Wayland / DRM-GBM / Surfaceless / fbdev）**：可传入宿主 `native_display`（如 `wl_display *` 或 `gbm_device *`）与 `native_window`；留 `NULL` 时自动按 `surfaceless -> GBM -> EGLDevice -> fbdev` 顺序创建零 X11 硬件上下文。
 
 ### 3.2 命令录制状态机规则
 

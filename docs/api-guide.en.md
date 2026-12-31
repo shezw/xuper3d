@@ -204,7 +204,7 @@ dev->ops->get_caps(dev, &caps);
 
 To bind an existing host GPU handle instead of creating a new one:
 - **Metal**: Pass `(__bridge void *)mtl_device` in `cfg.native_device`.
-- **EGL/GLES or GLX**: Optionally pass `cfg.native_display` and `cfg.native_window`; when left `NULL`, `xuper3d` bootstraps an offscreen/surfaceless hardware context automatically.
+- **EGL (Wayland / DRM-GBM / Surfaceless / fbdev)**: Optionally pass `cfg.native_display` (`wl_display *` or `gbm_device *`) and `cfg.native_window`; when left `NULL`, `xuper3d` bootstraps an X11-free hardware context automatically (`surfaceless -> GBM -> EGLDevice -> fbdev`).
 
 ### 3.2 Command Encoding Ordering Rules
 
