@@ -49,9 +49,11 @@ flowchart LR
         DUMP["Frame Snapshot Encoder\n--dump (.bmp / .ppm)"]
     end
 
-    subgraph HostOS["Native Host Platforms (Zero GLFW/SDL)"]
+    subgraph HostOS["Native Host Platforms (Zero GLFW/SDL/X11)"]
         MAC["macOS Cocoa NSWindow\nCALayer IOSurface Direct / CGImage"]
-        X11["Linux X11\nRuntime dlopen(libX11.so.6) XPutImage"]
+        WL["Linux Wayland\ndlopen(libwayland-client) xdg-shell + double-buffered wl_shm"]
+        DRM["Linux DRM/KMS\ndlopen(libdrm) double-buffered Dumb FB + PageFlip + evdev"]
+        FB["Linux fbdev (/dev/fb0)\n16/24/32-bpp + FBIOPAN_DISPLAY + evdev"]
         WIN["Windows Win32\nHWND + StretchDIBits 32-bit DIB"]
         HEAD["--headless Offscreen Execution\nZero Display Server Required"]
     end
@@ -60,7 +62,9 @@ flowchart LR
     App --> RB
     ZC --> MAC
     RB --> MAC
-    RB --> X11
+    RB --> WL
+    RB --> DRM
+    RB --> FB
     RB --> WIN
     RB --> HEAD
     RB --> DUMP
@@ -70,8 +74,12 @@ flowchart LR
 
 - **macOS (Cocoa `NSWindow` + `IOSurface` / `CGImage`)**:
   Bootstraps `NSApplication`, `NSWindow`, and a layer-backed `NSView` directly via the Objective-C runtime. When the active render target supports `X3D_EXT_SURFACE_IOSURFACE` (such as native Metal), `platform.c` binds the exported `IOSurfaceRef` directly to `CALayer.contents` for zero-copy presentation, falling back seamlessly to `CGImage` blitting for CPU pixel buffers.
-- **Linux (Dynamic `dlopen("libX11.so.6")`)**:
-  Requires zero X11 development headers at compile time. Interactive mode dynamically loads `libX11.so.6` at runtime (`XOpenDisplay`, `XCreateWindow`, `XPutImage`) and dispatches mouse/keyboard events; `--headless` mode skips X11 loading completely so binaries execute cleanly inside minimal headless containers.
+- **Linux (Zero X11: Native Wayland, DRM/KMS, and `fbdev` Backends)**:
+  Operates completely free of X11 and GLX, auto-probing in `Wayland -> DRM/KMS -> fbdev -> Headless` order by default or explicitly selectable via `--display <auto|wayland|drm|fbdev>` (or `X3D_LINUX_DISPLAY`):
+  - **Wayland**: Requires zero `libwayland-dev` headers or `wayland-scanner` at build time; dynamically loads `libwayland-client.so.0` at runtime, binds stable `xdg_wm_base` (with legacy `wl_shell` fallback), presents frames via double-buffered `memfd_create` `WL_SHM_FORMAT_XRGB8888` shared memory pools, and dispatches `wl_seat` pointer orbit/zoom and keyboard events;
+  - **DRM/KMS**: Requires zero `libdrm-dev` headers at build time; dynamically loads `libdrm.so.2`, discovers connected KMS connectors and preferred modes across `/dev/dri/card0..7` (or `--drm-device <path>`), presents tear-free double-buffered dumb scanout buffers via `drmModePageFlip`, and cleanly restores the original console CRTC mode on exit or `SIGINT`/`SIGTERM`;
+  - **`fbdev`**: Talks directly to `/dev/fb0` (or `--fb-device <path>` / `$FRAMEBUFFER`) via Linux kernel `<linux/fb.h>` `ioctl` + `mmap`, supporting **32-bpp** (`XRGB8888`/arbitrary bitfields), **24-bpp** (`RGB888`/`BGR888`), and embedded **16-bpp** (`RGB565`/arbitrary bitfields) panels with automatic `FBIOPAN_DISPLAY` hardware double-buffer panning (or flicker-free shadow buffering on single-page panels);
+  - **Console & Embedded Input**: In `DRM/KMS` and `fbdev` modes, polls `/dev/input/event*` (`evdev` mice, keyboards, and `EVIOCGABS`-normalized capacitive touchscreens for 3D camera orbit) alongside non-blocking SSH/UART terminal keys (`Space` to pause, `Q`/`Esc`/`Ctrl+C` for clean teardown).
 - **Windows (Win32 DIB)**:
   Creates a standard `HWND` via `CreateWindowEx` and blits top-down 32-bit ARGB buffers to the client rect via `StretchDIBits`.
 - **Hardware-Only Enforcement**:
@@ -88,6 +96,9 @@ Every example binary accepts the same CLI flags:
 | `--width <W>` | `960` (or demo default) | Initial drawing buffer and window client width in pixels |
 | `--height <H>` | `540` (or demo default) | Initial drawing buffer and window client height in pixels |
 | `--backend <name>` | `auto` | Select RHI backend: `auto`, `metal`, `vulkan`, `gles`, or `gl` |
+| `--display <mode>` | `auto` | Select Linux display backend (zero X11): `auto`, `wayland`, `drm` (`kms`), or `fbdev` (`fb`) |
+| `--drm-device <path>` | Auto-scan `/dev/dri/card0..7` | Override Linux DRM/KMS card path (also reads `X3D_DRM_DEVICE`) |
+| `--fb-device <path>` | `/dev/fb0` | Override Linux fbdev device path (also reads `X3D_FB_DEVICE` / `FRAMEBUFFER`) |
 | `--allow-software` | Disabled | Permit software GPU drivers (`llvmpipe`, `lavapipe`, `SwiftShader`) for headless CI containers |
 | `--dump <path>` | None | Write the final resolved frame to disk as an uncompressed `.bmp` or binary P6 `.ppm` image |
 
@@ -147,7 +158,7 @@ Every example binary accepts the same CLI flags:
 
 ## 4. Headless CI Capture & Cross-Backend Regression Commands
 
-Run all 5 examples on headless servers or CI runners without an X11/Wayland/macOS login window and dump deterministic frame captures:
+Run all 5 examples on headless servers or CI runners without a Wayland/DRM/fbdev/macOS display and dump deterministic frame captures:
 
 ```sh
 # 1. Build all examples
@@ -174,7 +185,7 @@ LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless \
 
 ## 5. Embedding `xuper3d` into a Custom Host Window
 
-Because `xuper3d` stays decoupled from GUI toolkits, integrating `x3d_rhi` or `x3d_gles` into your own host windowing layer (Cocoa, UIKit, Wayland, X11, Win32, Qt, or a custom browser compositor) comes down to choosing one of three presentation paths at end-of-frame:
+Because `xuper3d` stays decoupled from GUI toolkits, integrating `x3d_rhi` or `x3d_gles` into your own host display/windowing layer (Cocoa, UIKit, Wayland, DRM/KMS, fbdev, Win32, or a custom browser compositor) comes down to choosing one of three presentation paths at end-of-frame:
 
 ### Path A: macOS `NSView` / `CALayer` Zero-Copy `IOSurface` Presentation
 
@@ -202,13 +213,13 @@ On Linux drivers advertising `VK_EXT_external_memory_dma_buf` or `EGL_EXT_image_
 2. Export `X3D_EXT_SURFACE_DMABUF_FD` via `export_surface` or `x3d_gl_present_export_surface`;
 3. Pass `(int)(intptr_t)surf.handle` (the DMA-BUF fd), `surf.width`, `surf.height`, `surf.stride_bytes`, and `surf.drm_fourcc` directly to Wayland's `zwp_linux_dmabuf_v1_create_params` or `eglCreateImageKHR`, closing the exported fd once handed off.
 
-### Path C: Portable CPU Framebuffer Blit (Win32 DIB / X11 `XPutImage` / 2D Compositors)
+### Path C: Portable CPU Framebuffer Blit (Wayland `wl_shm` / DRM Dumb FB / `fbdev` / Win32 DIB / 2D Compositors)
 
-When blitting to an OS bitmap window or compositing a WebGL canvas alongside software-rasterized 2D UI/text layers:
+When blitting to a shared-memory surface, embedded `/dev/fb0`, or compositing a WebGL canvas alongside software-rasterized 2D UI/text layers:
 
 ```c
 /* Fill width * height uint32_t pixels (top-left origin, premultiplied 0xAARRGGBB) */
 X3dStatus st = x3d_gl_present_readback_argb(gl_ctx, host_argb_pixels, host_stride_px, true);
 assert(st == X3D_OK);
-/* Blit host_argb_pixels directly via StretchDIBits, XPutImage, or your 2D page compositor */
+/* Blit host_argb_pixels directly into Wayland wl_shm, DRM dumb FB, /dev/fb0, StretchDIBits, or your 2D compositor */
 ```

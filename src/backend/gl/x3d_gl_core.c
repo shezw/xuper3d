@@ -1,6 +1,6 @@
 /* xuper3d | Desktop OpenGL 3.2/3.3/4.1+ Core Profile Native RHI Backend | 2026-12-31
  * - macOS: dynamic OpenGL.framework CGL 4.1/3.2 Core + dynamic IOSurface shareable textures
- * - Linux/POSIX: dynamic libGL.so.1 (GLX) + headless libEGL.so.1 (EGL_OPENGL_API) Core fallback
+ * - Linux/POSIX: dynamic libEGL.so.1 (surfaceless / DRM-GBM / Wayland / EGLDevice) + libOpenGL.so.0 Core (zero X11/GLX)
  * @link: https://shezw.com | @author: shezw | @email: hello@shezw.com */
 
 #include "x3d_gl_rhi_common.inc"
@@ -405,6 +405,8 @@ X3dStatus x3d_gl_core_device_create(const X3dDeviceConfig *cfg, X3dDevice **out_
 
 #elif !defined(_WIN32)
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #define X3D_GL_EGL_DEFAULT_DISPLAY          ((void *)0)
 #define X3D_GL_EGL_NO_DISPLAY               ((void *)0)
@@ -423,13 +425,23 @@ X3dStatus x3d_gl_core_device_create(const X3dDeviceConfig *cfg, X3dDevice **out_
 #define X3D_GL_EGL_WIDTH                    0x3057
 #define X3D_GL_EGL_HEIGHT                   0x3056
 #define X3D_GL_EGL_EXTENSIONS               0x3055
+#define X3D_GL_EGL_PLATFORM_GBM_KHR         0x31D7u
+#define X3D_GL_EGL_PLATFORM_WAYLAND_KHR     0x31D8u
+#define X3D_GL_EGL_PLATFORM_DEVICE_EXT      0x313Fu
+#define X3D_GL_EGL_PLATFORM_SURFACELESS     0x31DDu
 
 typedef struct {
     void *lib_gl;
     void *lib_egl;
-    void *(*glx_get_proc)(const uint8_t *);
+    void *lib_gbm;
+    void *gbm_dev;
+    int   drm_fd;
+    void (*gbm_device_destroy)(void *);
 
     void    *(*eglGetDisplay)(void *);
+    void    *(*eglGetPlatformDisplay)(uint32_t, void *, const intptr_t *);
+    void    *(*eglGetPlatformDisplayEXT)(uint32_t, void *, const int32_t *);
+    uint32_t (*eglQueryDevicesEXT)(int32_t, void **, int32_t *);
     uint32_t (*eglInitialize)(void *, int32_t *, int32_t *);
     uint32_t (*eglTerminate)(void *);
     uint32_t (*eglBindAPI)(uint32_t);
@@ -439,6 +451,7 @@ typedef struct {
     void    *(*eglCreatePbufferSurface)(void *, void *, const int32_t *);
     uint32_t (*eglDestroySurface)(void *, void *);
     uint32_t (*eglMakeCurrent)(void *, void *, void *, void *);
+    void    *(*eglGetCurrentContext)(void);
     const char *(*eglQueryString)(void *, int32_t);
     void    *(*eglGetProcAddress)(const char *);
 
@@ -456,8 +469,7 @@ static void *x3d_posix_get_proc(void *lctx, const char *name)
     X3dPosixGlHost *h = (X3dPosixGlHost *)lctx;
     if (!h || !name) return NULL;
     void *sym = NULL;
-    if (h->use_egl && h->eglGetProcAddress) sym = h->eglGetProcAddress(name);
-    if (!sym && h->glx_get_proc) sym = h->glx_get_proc((const uint8_t *)name);
+    if (h->eglGetProcAddress) sym = h->eglGetProcAddress(name);
     if (!sym && h->lib_gl) sym = dlsym(h->lib_gl, name);
     return sym;
 }
@@ -483,20 +495,133 @@ static void x3d_posix_destroy_host(void *ctx, const X3dAllocator *alloc)
         if (h->own_ctx && h->egl_ctx && h->eglDestroyContext) (void)h->eglDestroyContext(h->egl_dpy, h->egl_ctx);
         if (h->own_dpy && h->eglTerminate) (void)h->eglTerminate(h->egl_dpy);
     }
+    if (h->gbm_dev && h->gbm_device_destroy) h->gbm_device_destroy(h->gbm_dev);
+    if (h->drm_fd >= 0) close(h->drm_fd);
+    if (h->lib_gbm) dlclose(h->lib_gbm);
     if (h->lib_gl) dlclose(h->lib_gl);
     if (h->lib_egl) dlclose(h->lib_egl);
     x3d_free(alloc, h, sizeof(X3dPosixGlHost));
 }
 
-static bool x3d_posix_try_headless_egl(X3dPosixGlHost *h, const X3dDeviceConfig *cfg)
+static void *x3d_posix_try_egl_platform(X3dPosixGlHost *h, uint32_t platform, void *native_dpy)
+{
+    void *dpy = X3D_GL_EGL_NO_DISPLAY;
+    if (h->eglGetPlatformDisplay) dpy = h->eglGetPlatformDisplay(platform, native_dpy, NULL);
+    if (dpy == X3D_GL_EGL_NO_DISPLAY && h->eglGetPlatformDisplayEXT) {
+        dpy = h->eglGetPlatformDisplayEXT(platform, native_dpy, NULL);
+    }
+    int32_t maj = 0, min = 0;
+    if (dpy != X3D_GL_EGL_NO_DISPLAY && h->eglInitialize(dpy, &maj, &min)) return dpy;
+    return X3D_GL_EGL_NO_DISPLAY;
+}
+
+static bool x3d_posix_open_egl_display_no_x11(X3dPosixGlHost *h, const X3dDeviceConfig *cfg)
+{
+    int32_t maj = 0, min = 0;
+    if (cfg && cfg->native_display) {
+        void *dpy = h->eglGetDisplay(cfg->native_display);
+        if (dpy != X3D_GL_EGL_NO_DISPLAY && h->eglInitialize(dpy, &maj, &min)) {
+            h->egl_dpy = dpy;
+            h->own_dpy = false;
+            return true;
+        }
+        dpy = x3d_posix_try_egl_platform(h, X3D_GL_EGL_PLATFORM_WAYLAND_KHR, cfg->native_display);
+        if (dpy == X3D_GL_EGL_NO_DISPLAY) {
+            dpy = x3d_posix_try_egl_platform(h, X3D_GL_EGL_PLATFORM_GBM_KHR, cfg->native_display);
+        }
+        if (dpy != X3D_GL_EGL_NO_DISPLAY) {
+            h->egl_dpy = dpy;
+            h->own_dpy = false;
+            return true;
+        }
+        return false;
+    }
+
+    const char *cexts = h->eglQueryString(X3D_GL_EGL_NO_DISPLAY, X3D_GL_EGL_EXTENSIONS);
+
+    if (!cexts || strstr(cexts, "EGL_MESA_platform_surfaceless") != NULL) {
+        void *dpy = x3d_posix_try_egl_platform(h, X3D_GL_EGL_PLATFORM_SURFACELESS, NULL);
+        if (dpy != X3D_GL_EGL_NO_DISPLAY) {
+            h->egl_dpy = dpy;
+            h->own_dpy = true;
+            return true;
+        }
+    }
+
+    if (!cexts || strstr(cexts, "platform_gbm") != NULL) {
+        void *lgbm = dlopen("libgbm.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!lgbm) lgbm = dlopen("libgbm.so", RTLD_LAZY | RTLD_LOCAL);
+        if (lgbm) {
+            void *(*create_dev)(int) = NULL;
+            void (*destroy_dev)(void *) = NULL;
+            void *s_cr = dlsym(lgbm, "gbm_create_device");
+            void *s_ds = dlsym(lgbm, "gbm_device_destroy");
+            if (s_cr) memcpy(&create_dev, &s_cr, sizeof(s_cr));
+            if (s_ds) memcpy(&destroy_dev, &s_ds, sizeof(s_ds));
+            if (create_dev && destroy_dev) {
+                char path[32];
+                for (int pass = 0; pass < 2; ++pass) {
+                    int base = (pass == 0) ? 128 : 0;
+                    for (int idx = 0; idx < 8; ++idx) {
+                        if (pass == 0) snprintf(path, sizeof(path), "/dev/dri/renderD%d", base + idx);
+                        else           snprintf(path, sizeof(path), "/dev/dri/card%d", idx);
+                        int fd = open(path, O_RDWR | O_CLOEXEC);
+                        if (fd < 0) continue;
+                        void *gdev = create_dev(fd);
+                        if (gdev) {
+                            void *dpy = x3d_posix_try_egl_platform(h, X3D_GL_EGL_PLATFORM_GBM_KHR, gdev);
+                            if (dpy != X3D_GL_EGL_NO_DISPLAY) {
+                                h->lib_gbm = lgbm;
+                                h->gbm_dev = gdev;
+                                h->drm_fd = fd;
+                                h->gbm_device_destroy = destroy_dev;
+                                h->egl_dpy = dpy;
+                                h->own_dpy = true;
+                                return true;
+                            }
+                            destroy_dev(gdev);
+                        }
+                        close(fd);
+                    }
+                }
+            }
+            dlclose(lgbm);
+        }
+    }
+
+    if (h->eglQueryDevicesEXT && (!cexts || strstr(cexts, "EGL_EXT_platform_device") != NULL)) {
+        void *devs[8];
+        int32_t ndevs = 0;
+        if (h->eglQueryDevicesEXT(8, devs, &ndevs) && ndevs > 0) {
+            for (int32_t i = 0; i < ndevs && i < 8; ++i) {
+                void *dpy = x3d_posix_try_egl_platform(h, X3D_GL_EGL_PLATFORM_DEVICE_EXT, devs[i]);
+                if (dpy != X3D_GL_EGL_NO_DISPLAY) {
+                    h->egl_dpy = dpy;
+                    h->own_dpy = true;
+                    return true;
+                }
+            }
+        }
+    }
+
+    void *dpy = h->eglGetDisplay(X3D_GL_EGL_DEFAULT_DISPLAY);
+    if (dpy != X3D_GL_EGL_NO_DISPLAY && h->eglInitialize(dpy, &maj, &min)) {
+        h->egl_dpy = dpy;
+        h->own_dpy = true;
+        return true;
+    }
+    return false;
+}
+
+static bool x3d_posix_init_egl_gl_core(X3dPosixGlHost *h, const X3dDeviceConfig *cfg)
 {
     h->lib_egl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!h->lib_egl) h->lib_egl = dlopen("libEGL.so", RTLD_LAZY | RTLD_LOCAL);
     if (!h->lib_egl) return false;
-    if (!h->lib_gl) {
-        h->lib_gl = dlopen("libOpenGL.so.0", RTLD_LAZY | RTLD_LOCAL);
-        if (!h->lib_gl) h->lib_gl = dlopen("libGL.so.1", RTLD_LAZY | RTLD_LOCAL);
-    }
+
+    h->lib_gl = dlopen("libOpenGL.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!h->lib_gl) h->lib_gl = dlopen("libGL.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!h->lib_gl) h->lib_gl = dlopen("libGL.so", RTLD_LAZY | RTLD_LOCAL);
     if (!h->lib_gl) return false;
 
 #define XPEL(fn) do { \
@@ -507,14 +632,28 @@ static bool x3d_posix_try_headless_egl(X3dPosixGlHost *h, const X3dDeviceConfig 
     XPEL(eglGetDisplay); XPEL(eglInitialize); XPEL(eglTerminate); XPEL(eglBindAPI);
     XPEL(eglChooseConfig); XPEL(eglCreateContext); XPEL(eglDestroyContext);
     XPEL(eglCreatePbufferSurface); XPEL(eglDestroySurface);
-    XPEL(eglMakeCurrent); XPEL(eglQueryString); XPEL(eglGetProcAddress);
+    XPEL(eglMakeCurrent); XPEL(eglGetCurrentContext);
+    XPEL(eglQueryString); XPEL(eglGetProcAddress);
 #undef XPEL
 
-    h->egl_dpy = h->eglGetDisplay((cfg && cfg->native_display) ? cfg->native_display : X3D_GL_EGL_DEFAULT_DISPLAY);
-    if (h->egl_dpy == X3D_GL_EGL_NO_DISPLAY) return false;
-    int32_t maj = 0, min = 0;
-    if (!h->eglInitialize(h->egl_dpy, &maj, &min)) { h->egl_dpy = NULL; return false; }
-    h->own_dpy = !(cfg && cfg->native_display);
+    void *gpd = dlsym(h->lib_egl, "eglGetPlatformDisplay");
+    if (!gpd) gpd = h->eglGetProcAddress("eglGetPlatformDisplay");
+    if (gpd) memcpy(&h->eglGetPlatformDisplay, &gpd, sizeof(gpd));
+
+    void *gpde = h->eglGetProcAddress("eglGetPlatformDisplayEXT");
+    if (gpde) memcpy(&h->eglGetPlatformDisplayEXT, &gpde, sizeof(gpde));
+
+    void *qdev = h->eglGetProcAddress("eglQueryDevicesEXT");
+    if (qdev) memcpy(&h->eglQueryDevicesEXT, &qdev, sizeof(qdev));
+
+    /* Reuse host-current EGL desktop OpenGL context if already active */
+    if (!cfg || (!cfg->native_device && !cfg->native_display)) {
+        if (h->eglGetCurrentContext && h->eglGetCurrentContext() != X3D_GL_EGL_NO_CONTEXT) {
+            return true;
+        }
+    }
+
+    if (!x3d_posix_open_egl_display_no_x11(h, cfg)) return false;
     if (!h->eglBindAPI(X3D_GL_EGL_OPENGL_API)) return false;
 
     const char *exts = h->eglQueryString(h->egl_dpy, X3D_GL_EGL_EXTENSIONS);
@@ -561,25 +700,9 @@ X3dStatus x3d_gl_core_device_create(const X3dDeviceConfig *cfg, X3dDevice **out_
                              ? cfg->allocator : x3d_default_allocator();
     X3dPosixGlHost *h = (X3dPosixGlHost *)x3d_calloc(&alloc, 1u, sizeof(X3dPosixGlHost));
     if (!h) return X3D_ERR_NOMEM;
+    h->drm_fd = -1;
 
-    h->lib_gl = dlopen("libGL.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!h->lib_gl) h->lib_gl = dlopen("libGL.so", RTLD_LAZY | RTLD_LOCAL);
-
-    bool have_ctx = false;
-    if (h->lib_gl) {
-        void *gp = dlsym(h->lib_gl, "glXGetProcAddressARB");
-        if (!gp) gp = dlsym(h->lib_gl, "glXGetProcAddress");
-        if (gp) memcpy(&h->glx_get_proc, &gp, sizeof(gp));
-
-        void *(*glx_cur)(void) = NULL;
-        void *cs = dlsym(h->lib_gl, "glXGetCurrentContext");
-        if (cs) {
-            memcpy(&glx_cur, &cs, sizeof(cs));
-            have_ctx = (glx_cur() != NULL);
-        }
-    }
-
-    if (!have_ctx && !x3d_posix_try_headless_egl(h, cfg)) {
+    if (!x3d_posix_init_egl_gl_core(h, cfg)) {
         x3d_posix_destroy_host(h, &alloc);
         return X3D_ERR_UNSUPPORTED;
     }

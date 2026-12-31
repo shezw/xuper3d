@@ -49,9 +49,11 @@ flowchart LR
         DUMP["无头/末帧快照编码器\n--dump (.bmp / .ppm)"]
     end
 
-    subgraph HostOS["原生宿主平台 (零 GLFW/SDL 依赖)"]
+    subgraph HostOS["原生宿主平台 (零 GLFW/SDL/X11 依赖)"]
         MAC["macOS Cocoa NSWindow\nCALayer IOSurface 直通 / CGImage"]
-        X11["Linux X11\n运行时 dlopen(libX11.so.6) XPutImage"]
+        WL["Linux Wayland\ndlopen(libwayland-client) xdg-shell + 双缓冲 wl_shm"]
+        DRM["Linux DRM/KMS\ndlopen(libdrm) 双缓冲 Dumb FB + PageFlip + evdev"]
+        FB["Linux fbdev (/dev/fb0)\n16/24/32-bpp + FBIOPAN_DISPLAY + evdev"]
         WIN["Windows Win32\nHWND + StretchDIBits 32-bit DIB"]
         HEAD["--headless 纯离屏执行\n无需窗口或显示连接"]
     end
@@ -60,7 +62,9 @@ flowchart LR
     App --> RB
     ZC --> MAC
     RB --> MAC
-    RB --> X11
+    RB --> WL
+    RB --> DRM
+    RB --> FB
     RB --> WIN
     RB --> HEAD
     RB --> DUMP
@@ -70,8 +74,12 @@ flowchart LR
 
 - **macOS (Cocoa + `IOSurface` / `CGImage`)**：
   通过 Objective-C 运行时创建 `NSApplication`、`NSWindow` 与支持 `wantsLayer = YES` 的视图。当底层渲染目标支持 `X3D_EXT_SURFACE_IOSURFACE`（如原生 Metal 后端）时，直接将导出的 `IOSurfaceRef` 绑定至窗口图层实现零拷贝硬件合成；若使用非共享纹理路径，则通过 `CGDataProvider` / `CGImage` 绘制到窗口上下文。
-- **Linux (动态 `dlopen("libX11.so.6")`)**：
-  构建期无需安装 `libx11-dev` 头文件或链接 `-lX11`。交互窗口模式下在运行时通过 `dlopen("libX11.so.6")` 解析 `XOpenDisplay`、`XCreateWindow`、`XPutImage` 等符号完成窗口呈现与鼠标/键盘事件分发；在 `--headless` 模式下完全跳过 X11 加载，可在无图形界面的极简容器内直接运行。
+- **Linux（零 X11：Wayland / DRM-KMS / fbdev 三后端自动探测与显式切换）**：
+  完全不依赖 X11 / GLX，默认按 `Wayland -> DRM/KMS -> fbdev -> Headless` 顺序自动探测，亦可通过 `--display <auto|wayland|drm|fbdev>` 或环境变量 `X3D_LINUX_DISPLAY` 显式指定：
+  - **Wayland**：构建期无需 `libwayland-dev` 或 `wayland-scanner`，运行时 `dlopen("libwayland-client.so.0")` 直接绑定稳定版 `xdg_wm_base`（兼容旧版 `wl_shell` 回退），采用 `memfd_create` 双缓冲 `WL_SHM_FORMAT_XRGB8888` 共享内存提交帧画面，并处理 `wl_seat` 指针拖拽/滚轮缩放与键盘输入；
+  - **DRM/KMS**：构建期无需 `libdrm-dev`，运行时 `dlopen("libdrm.so.2")` 自动扫描 `/dev/dri/card0..7`（或 `--drm-device <path>`）已连接的 KMS 显示接口与首选分辨率，创建双缓冲 Dumb Scanout 帧缓冲并执行无撕裂 `drmModePageFlip` 翻页，退出或收到 `SIGINT`/`SIGTERM` 时自动恢复原控制台 CRTC 模式；
+  - **fbdev**：纯 Linux 内核 `<linux/fb.h>` `ioctl` + `mmap` 直写 `/dev/fb0`（或 `--fb-device <path>` / `$FRAMEBUFFER`），原生适配 **32-bpp**（`XRGB8888`/任意位域）、**24-bpp**（`RGB888`/`BGR888`）与嵌入式常用的 **16-bpp**（`RGB565`/任意位域），在 `yres_virtual >= 2 * yres` 时自动启用 `FBIOPAN_DISPLAY` 硬件双缓冲翻页，单缓冲面板自动启用无闪烁 Shadow Buffer；
+  - **控制台与嵌入式输入**：在 `DRM/KMS` 与 `fbdev` 模式下自动非阻塞轮询 `/dev/input/event*`（`evdev` 鼠标、键盘及带 `EVIOCGABS` 坐标归一化的电容触摸屏拖拽旋转）以及串口/SSH 终端非阻塞按键（`Space` 暂停、`Q`/`Esc`/`Ctrl+C` 安全退出并恢复现场）。
 - **Windows (Win32 GDI DIB)**：
   使用标准 `RegisterClassEx` / `CreateWindowEx` 创建原生 `HWND` 窗口，并通过 `StretchDIBits` 将自顶向下（Top-Down）32 位 ARGB 帧缓冲直接传送至窗口客户区。
 - **硬件适配器门禁**：
@@ -88,6 +96,9 @@ flowchart LR
 | `--width <W>` | `960`（或示例默认宽度） | 初始绘图缓冲与窗口客户区像素宽度 |
 | `--height <H>` | `540`（或示例默认高度） | 初始绘图缓冲与窗口客户区像素高度 |
 | `--backend <name>` | `auto` | 指定 RHI 后端：`auto`、`metal`、`vulkan`、`gles`、`gl` |
+| `--display <mode>` | `auto` | Linux 显示输出后端（零 X11）：`auto`、`wayland`、`drm`（或 `kms`）、`fbdev`（或 `fb`） |
+| `--drm-device <path>` | 自动扫描 `/dev/dri/card0..7` | 指定 Linux DRM/KMS 设备节点路径（也可设置 `X3D_DRM_DEVICE`） |
+| `--fb-device <path>` | `/dev/fb0` | 指定 Linux fbdev 帧缓冲设备路径（也可设置 `X3D_FB_DEVICE` 或 `FRAMEBUFFER`） |
 | `--allow-software` | 关闭 | 允许在 `llvmpipe` / `lavapipe` / `SwiftShader` 等软件驱动上运行（供无 GPU CI 容器使用） |
 | `--dump <path>` | 无 | 退出前将最后一帧已解析的画面保存为未压缩 24/32 位 `.bmp` 或二进制 P6 `.ppm` 图像 |
 
@@ -174,7 +185,7 @@ LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless \
 
 ## 5. 将 `xuper3d` 嵌入自定义宿主窗口
 
-`xuper3d` 核心库刻意不耦合具体 GUI 工具包。将 `x3d_rhi` 或 `x3d_gles` 接入自有窗口系统（Cocoa、UIKit、Wayland、X11、Win32、Qt 或自研浏览器合成器）只需在每帧末尾对接以下三种上屏路径之一：
+`xuper3d` 核心库刻意不耦合具体 GUI 工具包。将 `x3d_rhi` 或 `x3d_gles` 接入自有显示与窗口系统（Cocoa、UIKit、Wayland、DRM/KMS、fbdev、Win32 或自研浏览器合成器）只需在每帧末尾对接以下三种上屏路径之一：
 
 ### 路径 A：macOS `NSView` / `CALayer` 零拷贝 `IOSurface` 直通
 
@@ -202,13 +213,13 @@ if (x3d_gl_present_export_surface(gl_ctx, &surf, true) == X3D_OK &&
 2. 调用 `export_surface`（或 `x3d_gl_present_export_surface`）获取 `X3D_EXT_SURFACE_DMABUF_FD`；
 3. 将 `(int)(intptr_t)surf.handle`（文件描述符）、`surf.width`、`surf.height`、`surf.stride_bytes` 与 `surf.drm_fourcc` 直接提交给 Wayland `zwp_linux_dmabuf_v1_create_params` 或宿主合成器的 `eglCreateImageKHR`，并在传递完成后按约定 `close(fd)`。
 
-### 路径 C：通用跨平台内存帧缓冲传送（Win32 DIB / X11 `XPutImage` / 2D 混合器）
+### 路径 C：通用跨平台内存帧缓冲传送（Wayland `wl_shm` / DRM Dumb FB / `fbdev` / Win32 DIB / 2D 混合器）
 
-当目标窗口使用 CPU 内存位图或需要将 WebGL 画布与软件 2D 图层（如文字/UI 光栅器）混合时：
+当目标显示层使用共享内存帧缓冲、嵌入式 `fbdev` 或需要将 WebGL 画布与软件 2D 图层（如文字/UI 光栅器）混合时：
 
 ```c
 /* 分配 width * height 个 uint32_t (左上角原点，预乘 0xAARRGGBB) */
 X3dStatus st = x3d_gl_present_readback_argb(gl_ctx, host_argb_pixels, host_stride_px, true);
 assert(st == X3D_OK);
-/* 直接送入 Win32 StretchDIBits、X11 XPutImage 或宿主 2D 合成器 */
+/* 直接送入 Wayland wl_shm、DRM Dumb Buffer、/dev/fb0、Win32 StretchDIBits 或宿主 2D 合成器 */
 ```

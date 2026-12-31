@@ -55,8 +55,8 @@ flowchart TD
     subgraph Backends["原生 GPU 驱动后端"]
         Metal["Apple Metal\nMetal.framework + IOSurface"]
         Vulkan["Vulkan 1.1+\ndlopen 动态加载 + DMA-BUF"]
-        GLES["OpenGL ES 3.0+ / EGL\nlibEGL + libGLESv2 + DMA-BUF"]
-        GLCore["Desktop OpenGL 3.3/4.1 Core\nCGL + IOSurface / GLX / Surfaceless EGL"]
+        GLES["OpenGL ES 3.0+ / EGL\nSurfaceless / DRM-GBM / Wayland / fbdev + DMA-BUF"]
+        GLCore["Desktop OpenGL 3.3/4.1 Core\nCGL + IOSurface / EGL Surfaceless & GBM"]
     end
 
     GLSL100 --> IR
@@ -98,8 +98,8 @@ flowchart TD
 |---|---|---|---|---|---|---|
 | `X3D_BACKEND_METAL` | `X3D_ENABLE_METAL` | macOS / Apple Silicon & Intel | 链接系统 `Metal`、`QuartzCore`、`IOSurface` 框架 | `X3D_TARGET_MSL` (MSL 2.1+) | 原生 `MTLComputeCommandEncoder` | `X3D_EXT_SURFACE_IOSURFACE` / `MTL_TEXTURE` |
 | `X3D_BACKEND_VULKAN` | `X3D_ENABLE_VULKAN` | Linux / Windows / macOS (MoltenVK) | 零 SDK 头文件，运行时 `dlopen` 加载 `libvulkan` / `vulkan-1.dll` | `X3D_TARGET_SPIRV` (SPIR-V 1.3) | 原生 `VkPipeline` (Compute) | `X3D_EXT_SURFACE_DMABUF_FD` / `VK_IMAGE` |
-| `X3D_BACKEND_GLES` | `X3D_ENABLE_GLES` | 嵌入式/桌面 Linux / Android | 零 SDK 头文件，运行时 `dlopen` 加载 `libEGL.so.1` + `libGLESv2.so.2` | `X3D_TARGET_GLSL_ES3` | GLES 3.1+ `glDispatchCompute` | `X3D_EXT_SURFACE_DMABUF_FD` (`EGLImage`) / `GL_TEXTURE` |
-| `X3D_BACKEND_GL` | `X3D_ENABLE_GL` | macOS / Linux / Windows | 动态加载 macOS `CGL` 或 Linux `libGL.so.1` (`GLX` / Surfaceless `EGL`) | `X3D_TARGET_GLSL_330` | GL 4.3+ / `ARB_compute_shader` | macOS `IOSurface` / `X3D_EXT_SURFACE_GL_TEXTURE` |
+| `X3D_BACKEND_GLES` | `X3D_ENABLE_GLES` | 嵌入式/桌面 Linux / Android | 零 SDK 头文件，运行时 `dlopen` 加载 `libEGL.so.1`（`surfaceless` / `GBM` / `Wayland` / `fbdev`）+ `libGLESv2.so.2` | `X3D_TARGET_GLSL_ES3` | GLES 3.1+ `glDispatchCompute` | `X3D_EXT_SURFACE_DMABUF_FD` (`EGLImage`) / `GL_TEXTURE` |
+| `X3D_BACKEND_GL` | `X3D_ENABLE_GL` | macOS / Linux / Windows | 动态加载 macOS `CGL` 或 Linux 纯 `EGL`（`surfaceless` / `GBM` / `Wayland`，零 X11/GLX）+ `libOpenGL.so.0` | `X3D_TARGET_GLSL_330` | GL 4.3+ / `ARB_compute_shader` | macOS `IOSurface` / `X3D_EXT_SURFACE_GL_TEXTURE` |
 
 ## 着色器编译器支持矩阵
 
@@ -272,7 +272,7 @@ xuper3d_attach(your_target)
 
 ## 原生示例程序 (`examples/`)
 
-所有示例均基于纯 C11 跨平台窗口与无头测试框架（[examples/platform.h](examples/platform.h) + [examples/platform.c](examples/platform.c)）：macOS 使用 Cocoa `NSWindow` + `IOSurface` / `CGImage`，Linux 使用动态 `dlopen("libX11.so.6")` X11 窗口，Windows 使用 Win32 DIB；同时支持统一命令行参数 `--headless`、`--frames <N>`、`--width <W>`、`--height <H>`、`--backend <auto|metal|vulkan|gles|gl>`、`--allow-software` 与 `--dump <out.bmp|out.ppm>`。
+所有示例均基于纯 C11 跨平台窗口与无头测试框架（[examples/platform.h](examples/platform.h) + [examples/platform.c](examples/platform.c)）：macOS 使用 Cocoa `NSWindow` + `IOSurface` / `CGImage`，Linux 不依赖 X11，原生支持 **Wayland**（`xdg-shell` + 双缓冲 `wl_shm`）、**DRM/KMS**（双缓冲 Dumb Scanout + Page Flip）与 **fbdev**（`/dev/fb0` 16/24/32-bpp + `FBIOPAN_DISPLAY`）并集成 `evdev` 键鼠/触摸屏输入，Windows 使用 Win32 DIB；同时支持统一命令行参数 `--headless`、`--frames <N>`、`--width <W>`、`--height <H>`、`--backend <auto|metal|vulkan|gles|gl>`、`--display <auto|wayland|drm|fbdev>`、`--drm-device <path>`、`--fb-device <path>`、`--allow-software` 与 `--dump <out.bmp|out.ppm>`。
 
 | 可执行目标 | 源文件 | 使用层 | 演示特性 |
 |---|---|---|---|

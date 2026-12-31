@@ -103,18 +103,27 @@ extern "C" {
  * CLI Configuration, Strict Leak Tracker & Platform Window State
  * ========================================================================== */
 
+typedef enum {
+    X3D_LINUX_DISPLAY_AUTO    = 0, /* Probe: Wayland -> DRM/KMS -> fbdev -> Headless */
+    X3D_LINUX_DISPLAY_WAYLAND = 1, /* Native Wayland client (xdg-shell / wl_shell + wl_shm) */
+    X3D_LINUX_DISPLAY_DRM     = 2, /* Direct Linux DRM/KMS scanout (double-buffered dumb FB) */
+    X3D_LINUX_DISPLAY_FBDEV   = 3  /* Direct Linux fbdev (/dev/fb0, 16/24/32-bpp + pan) */
+} X3dLinuxDisplayKind;
+
 typedef struct {
-    const char    *title;
-    uint32_t       width;
-    uint32_t       height;
-    uint32_t       max_frames;             /* 0 = interactive until window closed */
-    bool           headless;               /* --headless: run offscreen without OS window */
-    bool           allow_software_adapter; /* --allow-software or LIBGL_ALWAYS_SOFTWARE=1 */
-    X3dBackendKind preferred_backend;      /* --backend <auto|metal|vulkan|gles|gl> */
-    const char    *dump_path;              /* --dump <path.bmp|path.ppm> */
-    bool           width_explicit;
-    bool           height_explicit;
-    bool           frames_explicit;
+    const char         *title;
+    uint32_t            width;
+    uint32_t            height;
+    uint32_t            max_frames;             /* 0 = interactive until window closed */
+    bool                headless;               /* --headless: run offscreen without OS window */
+    bool                allow_software_adapter; /* --allow-software or LIBGL_ALWAYS_SOFTWARE=1 */
+    X3dBackendKind      preferred_backend;      /* --backend <auto|metal|vulkan|gles|gl> */
+    X3dLinuxDisplayKind linux_display;          /* --display <auto|wayland|drm|fbdev> (Linux, zero X11) */
+    const char         *display_device;         /* --drm-device /dev/dri/card0 or --fb-device /dev/fb0 */
+    const char         *dump_path;              /* --dump <path.bmp|path.ppm> */
+    bool                width_explicit;
+    bool                height_explicit;
+    bool                frames_explicit;
 } X3dPlatConfig;
 
 typedef struct {
@@ -135,7 +144,7 @@ typedef struct X3dPlatform {
     bool          paused;
     bool          resized;
 
-    /* Interactive orbit camera state (left-drag yaw/pitch, wheel zoom) */
+    /* Interactive orbit camera state (left-drag / touch yaw/pitch, wheel zoom) */
     float         orbit_yaw;
     float         orbit_pitch;
     float         camera_distance;
@@ -151,6 +160,8 @@ typedef struct X3dPlatform {
     uint64_t      fps_window_ns;
     uint32_t      fps_frame_accum;
     char          backend_tag[64];
+    char          display_tag[48];
+    X3dLinuxDisplayKind active_linux_display;
 
     void         *native_state;
 } X3dPlatform;
@@ -158,6 +169,7 @@ typedef struct X3dPlatform {
 /* Monotonic nanosecond clock */
 uint64_t     x3d_plat_now_ns(void);
 const char  *x3d_plat_backend_name(X3dBackendKind kind);
+const char  *x3d_plat_linux_display_name(X3dLinuxDisplayKind kind);
 
 /* Strict leak-tracking X3dAllocator */
 X3dAllocator x3d_plat_init_mem_tracker(X3dPlatMemTracker *tracker);

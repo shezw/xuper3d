@@ -21,7 +21,7 @@ if ! command -v make >/dev/null 2>&1 && command -v ninja >/dev/null 2>&1; then
   GEN_ARGS=(-G Ninja)
 fi
 
-if [[ "$(uname -s)" == "Linux" ]] && [[ -z "${DISPLAY:-}" ]] && [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+if [[ "$(uname -s)" == "Linux" ]] && [[ -z "${WAYLAND_DISPLAY:-}" ]] && [[ ! -e /dev/dri/renderD128 ]] && [[ ! -e /dev/dri/card0 ]] && [[ ! -e /dev/fb0 ]]; then
   export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
   export EGL_PLATFORM="${EGL_PLATFORM:-surfaceless}"
 fi

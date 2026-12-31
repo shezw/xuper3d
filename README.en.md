@@ -55,8 +55,8 @@ flowchart TD
     subgraph Backends["Native GPU Backends"]
         Metal["Apple Metal\nMetal.framework + IOSurface"]
         Vulkan["Vulkan 1.1+\nDynamic dlopen Loader + DMA-BUF"]
-        GLES["OpenGL ES 3.0+ / EGL\nlibEGL + libGLESv2 + DMA-BUF"]
-        GLCore["Desktop OpenGL 3.3/4.1 Core\nCGL + IOSurface / GLX / Surfaceless EGL"]
+        GLES["OpenGL ES 3.0+ / EGL\nSurfaceless / DRM-GBM / Wayland / fbdev + DMA-BUF"]
+        GLCore["Desktop OpenGL 3.3/4.1 Core\nCGL + IOSurface / EGL Surfaceless & GBM"]
     end
 
     GLSL100 --> IR
@@ -98,8 +98,8 @@ Attach `xuper3d` to any CMake target via `xuper3d_attach(<target>)` in [Xuper3D.
 |---|---|---|---|---|---|---|
 | `X3D_BACKEND_METAL` | `X3D_ENABLE_METAL` | macOS (Apple Silicon & Intel) | Links system `Metal`, `QuartzCore`, and `IOSurface` frameworks | `X3D_TARGET_MSL` (MSL 2.1+) | Native `MTLComputeCommandEncoder` | `X3D_EXT_SURFACE_IOSURFACE` / `MTL_TEXTURE` |
 | `X3D_BACKEND_VULKAN` | `X3D_ENABLE_VULKAN` | Linux / Windows / macOS (MoltenVK) | Zero SDK headers; runtime `dlopen` of `libvulkan` / `vulkan-1.dll` | `X3D_TARGET_SPIRV` (SPIR-V 1.3) | Native `VkPipeline` (Compute) | `X3D_EXT_SURFACE_DMABUF_FD` / `VK_IMAGE` |
-| `X3D_BACKEND_GLES` | `X3D_ENABLE_GLES` | Embedded & Desktop Linux / Android | Zero SDK headers; runtime `dlopen` of `libEGL.so.1` + `libGLESv2.so.2` | `X3D_TARGET_GLSL_ES3` | GLES 3.1+ `glDispatchCompute` | `X3D_EXT_SURFACE_DMABUF_FD` (`EGLImage`) / `GL_TEXTURE` |
-| `X3D_BACKEND_GL` | `X3D_ENABLE_GL` | macOS / Linux / Windows | Runtime `dlopen` of macOS `CGL` or Linux `libGL.so.1` (`GLX` / Surfaceless `EGL`) | `X3D_TARGET_GLSL_330` | GL 4.3+ / `ARB_compute_shader` | macOS `IOSurface` / `X3D_EXT_SURFACE_GL_TEXTURE` |
+| `X3D_BACKEND_GLES` | `X3D_ENABLE_GLES` | Embedded & Desktop Linux / Android | Zero SDK headers; runtime `dlopen` of `libEGL.so.1` (`surfaceless` / `GBM` / `Wayland` / `fbdev`) + `libGLESv2.so.2` | `X3D_TARGET_GLSL_ES3` | GLES 3.1+ `glDispatchCompute` | `X3D_EXT_SURFACE_DMABUF_FD` (`EGLImage`) / `GL_TEXTURE` |
+| `X3D_BACKEND_GL` | `X3D_ENABLE_GL` | macOS / Linux / Windows | Runtime `dlopen` of macOS `CGL` or Linux pure `EGL` (`surfaceless` / `GBM` / `Wayland`, zero X11/GLX) + `libOpenGL.so.0` | `X3D_TARGET_GLSL_330` | GL 4.3+ / `ARB_compute_shader` | macOS `IOSurface` / `X3D_EXT_SURFACE_GL_TEXTURE` |
 
 ## Shader Compiler Matrix
 
@@ -272,7 +272,7 @@ xuper3d_attach(your_target)
 
 ## Runnable Examples (`examples/`)
 
-All examples share the pure-C11 cross-platform windowing and headless harness ([examples/platform.h](examples/platform.h) + [examples/platform.c](examples/platform.c)): Cocoa `NSWindow` + zero-copy `IOSurface` / `CGImage` on macOS, dynamic `dlopen("libX11.so.6")` X11 windowing on Linux, and Win32 DIB blitting on Windows, with uniform CLI flags `--headless`, `--frames <N>`, `--width <W>`, `--height <H>`, `--backend <auto|metal|vulkan|gles|gl>`, `--allow-software`, and `--dump <out.bmp|out.ppm>`.
+All examples share the pure-C11 cross-platform windowing and headless harness ([examples/platform.h](examples/platform.h) + [examples/platform.c](examples/platform.c)): Cocoa `NSWindow` + zero-copy `IOSurface` / `CGImage` on macOS, X11-free Linux backends spanning **Wayland** (`xdg-shell` + double-buffered `wl_shm`), **DRM/KMS** (double-buffered dumb scanout + page flip), and **fbdev** (`/dev/fb0` 16/24/32-bpp + `FBIOPAN_DISPLAY`) paired with `evdev` mouse/keyboard/touchscreen input, and Win32 DIB blitting on Windows, with uniform CLI flags `--headless`, `--frames <N>`, `--width <W>`, `--height <H>`, `--backend <auto|metal|vulkan|gles|gl>`, `--display <auto|wayland|drm|fbdev>`, `--drm-device <path>`, `--fb-device <path>`, `--allow-software`, and `--dump <out.bmp|out.ppm>`.
 
 | Binary Target | Source File | Layer | Showcase |
 |---|---|---|---|
