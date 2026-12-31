@@ -317,6 +317,7 @@ static void destroy_default_fb(X3dGlContext *ctx)
     }
     ctx->default_ds_fmt = X3D_FMT_UNDEFINED;
     ctx->default_color_fmt = X3D_FMT_UNDEFINED;
+    ctx->default_fb_initialized = false;
 }
 
 static X3dStatus create_default_fb(X3dGlContext *ctx, uint32_t w, uint32_t h)
@@ -414,6 +415,7 @@ static X3dStatus create_default_fb(X3dGlContext *ctx, uint32_t w, uint32_t h)
     ctx->cfg.width = w;
     ctx->cfg.height = h;
     ctx->default_fb_needs_clear = true;
+    ctx->default_fb_initialized = false;
     return X3D_OK;
 }
 

@@ -383,6 +383,7 @@ static X3dStatus begin_fbo_pass(X3dGlContext *ctx, X3dGLuint fbo_id,
         ctx->pass_open = true;
         ctx->pass_fbo = fbo_id;
         ctx->bound_pso = NULL;
+        if (fbo_id == 0u) ctx->default_fb_initialized = true;
         if (rp.occlusion_query_set && ctx->dev->ops->begin_query) {
             ctx->dev->ops->begin_query(ctx->dev, rp.occlusion_query_set, 0u);
         }
@@ -1042,6 +1043,7 @@ void x3d_gl_blit_framebuffer(X3dGlContext *ctx, X3dGLint srcX0, X3dGLint srcY0, 
                                                       srcX0, rsy0, srcX1, rsy1,
                                                       ctx->default_color_tex, 0u, 0u,
                                                       dstX0, rdy0, dstX1, rdy1, rfilt);
+                    ctx->default_fb_initialized = true;
                 }
             } else {
                 X3dGlesFramebuffer *dfb = x3d_gles_get_framebuffer(ctx, ctx->bound_draw_fbo);

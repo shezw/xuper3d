@@ -1016,6 +1016,7 @@ struct X3dGlContext {
     X3dTextureFormat default_ds_fmt;
     uint32_t         default_samples;
     bool             default_fb_needs_clear;
+    bool             default_fb_initialized;
     X3dGLenum        default_draw_buffer;
     X3dGLenum        default_read_buffer;
 

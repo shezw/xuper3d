@@ -408,6 +408,7 @@ typedef id             (*ObjcNextEvent)(id, SEL, unsigned long, id, id, BOOL);
 typedef void           (*ObjcVoid0)(id, SEL);
 typedef void           (*ObjcVoidId)(id, SEL, id);
 typedef void           (*ObjcVoidBool)(id, SEL, BOOL);
+typedef void           (*ObjcVoidCGFloat)(id, SEL, CGFloat);
 typedef BOOL           (*ObjcBool0)(id, SEL);
 typedef BOOL           (*ObjcBoolLong)(id, SEL, long);
 typedef unsigned long  (*ObjcULong0)(id, SEL);
@@ -428,6 +429,7 @@ typedef struct {
     id               view;
     id               delegate;
     CGColorSpaceRef  color_space;
+    CGFloat          backing_scale;
     uint8_t         *present_rgba;
     size_t           present_cap;
     bool             dragging;
@@ -534,6 +536,23 @@ static bool native_window_open(X3dPlatform *plat)
     ((ObjcVoidBool)objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), (BOOL)1);
     ((ObjcVoid0)objc_msgSend)(app, sel_registerName("finishLaunching"));
 
+    /* Query Retina HiDPI backingScaleFactor and size render buffer in physical pixels */
+    CGFloat scale = ((ObjcCGFloat0)objc_msgSend)(win, sel_registerName("backingScaleFactor"));
+    if (!(scale >= 1.0)) scale = 1.0;
+    ms->backing_scale = scale;
+    id layer = ((ObjcId0)objc_msgSend)(view, sel_registerName("layer"));
+    if (layer) {
+        ((ObjcVoidCGFloat)objc_msgSend)(layer, sel_registerName("setContentsScale:"), scale);
+    }
+    CGRect bounds = X3D_OBJC_MSG_RECT(view, sel_registerName("bounds"));
+    uint32_t bw = (bounds.size.width * scale >= 16.0) ? (uint32_t)lround(bounds.size.width * scale) : 16u;
+    uint32_t bh = (bounds.size.height * scale >= 16.0) ? (uint32_t)lround(bounds.size.height * scale) : 16u;
+    if (bw != plat->width || bh != plat->height) {
+        plat->width = bw;
+        plat->height = bh;
+        plat->resized = true;
+    }
+
     if (pool) ((ObjcVoid0)objc_msgSend)(pool, sel_registerName("drain"));
     plat->native_state = ms;
     return true;
@@ -632,9 +651,18 @@ static void native_window_poll(X3dPlatform *plat)
 
     ((ObjcVoid0)objc_msgSend)(ms->app, sel_registerName("updateWindows"));
 
+    CGFloat scale = ((ObjcCGFloat0)objc_msgSend)(ms->window, sel_registerName("backingScaleFactor"));
+    if (!(scale >= 1.0)) scale = 1.0;
+    if (scale != ms->backing_scale) {
+        ms->backing_scale = scale;
+        id layer = ((ObjcId0)objc_msgSend)(ms->view, sel_registerName("layer"));
+        if (layer) {
+            ((ObjcVoidCGFloat)objc_msgSend)(layer, sel_registerName("setContentsScale:"), scale);
+        }
+    }
     CGRect bounds = X3D_OBJC_MSG_RECT(ms->view, sel_registerName("bounds"));
-    uint32_t nw = bounds.size.width >= 16.0 ? (uint32_t)bounds.size.width : 16u;
-    uint32_t nh = bounds.size.height >= 16.0 ? (uint32_t)bounds.size.height : 16u;
+    uint32_t nw = (bounds.size.width * scale >= 16.0) ? (uint32_t)lround(bounds.size.width * scale) : 16u;
+    uint32_t nh = (bounds.size.height * scale >= 16.0) ? (uint32_t)lround(bounds.size.height * scale) : 16u;
     if (nw != plat->width || nh != plat->height) {
         plat->width = nw;
         plat->height = nh;
@@ -664,6 +692,9 @@ static bool native_present_iosurface(X3dPlatform *plat, void *iosurface_handle)
         id cat = (id)objc_getClass("CATransaction");
         ((ObjcVoid0)objc_msgSend)(cat, sel_registerName("begin"));
         ((ObjcVoidBool)objc_msgSend)(cat, sel_registerName("setDisableActions:"), (BOOL)1);
+        if (ms->backing_scale >= 1.0) {
+            ((ObjcVoidCGFloat)objc_msgSend)(layer, sel_registerName("setContentsScale:"), ms->backing_scale);
+        }
         ((ObjcVoidId)objc_msgSend)(layer, sel_registerName("setContents:"), (id)0);
         ((ObjcVoidId)objc_msgSend)(layer, sel_registerName("setContents:"), (id)iosurface_handle);
         ((ObjcVoid0)objc_msgSend)(cat, sel_registerName("commit"));
@@ -710,6 +741,9 @@ static bool native_present_rgba8(X3dPlatform *plat, const uint8_t *rgba,
         id cat = (id)objc_getClass("CATransaction");
         ((ObjcVoid0)objc_msgSend)(cat, sel_registerName("begin"));
         ((ObjcVoidBool)objc_msgSend)(cat, sel_registerName("setDisableActions:"), (BOOL)1);
+        if (ms->backing_scale >= 1.0) {
+            ((ObjcVoidCGFloat)objc_msgSend)(layer, sel_registerName("setContentsScale:"), ms->backing_scale);
+        }
         ((ObjcVoidId)objc_msgSend)(layer, sel_registerName("setContents:"), (id)img);
         ((ObjcVoid0)objc_msgSend)(cat, sel_registerName("commit"));
     }

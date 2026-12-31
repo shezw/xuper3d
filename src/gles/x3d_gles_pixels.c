@@ -1755,7 +1755,9 @@ static bool resolve_read_color_source(X3dGlContext *ctx, X3dTexture **out_tex, X
         if (ctx->default_read_buffer == GL_NONE) {
             *out_err = GL_INVALID_OPERATION; return false;
         }
-        x3d_gles_ensure_default_fb_cleared(ctx);
+        if (!ctx->default_fb_initialized) {
+            x3d_gles_ensure_default_fb_cleared(ctx);
+        }
         *out_tex = ctx->default_color_tex;
         *out_fmt = ctx->default_color_fmt;
         *out_w = ctx->width;
@@ -1808,6 +1810,24 @@ static bool read_fbo_rect_bottom_left_raw(X3dGlContext *ctx, X3dTexture *src_tex
     bool user_fbo = (ctx->bound_read_fbo != 0u);
     uint32_t cw = (uint32_t)(cx1 - cx0);
     uint32_t ch = (uint32_t)(cy1 - cy0);
+
+    /* When preserveDrawingBuffer:false armed default_fb_needs_clear after composition,
+     * synthesize cleared bytes for JS glReadPixels / glCopyTex* without wiping default_color_tex
+     * so pure DOM/selection repaints in the host compositor retain the last presented 3D frame. */
+    if (!user_fbo && ctx->default_fb_needs_clear && ctx->default_fb_initialized) {
+        if (!ctx->cfg.alpha && bpp == 4u) {
+            uint32_t dx_off = (uint32_t)(cx0 - x0);
+            uint32_t dy_off = (uint32_t)(cy0 - y0);
+            for (uint32_t r = 0u; r < ch; ++r) {
+                uint8_t *row_p = dst_raw + (size_t)(dy_off + r) * dst_row + (size_t)dx_off * 4u;
+                for (uint32_t c = 0u; c < cw; ++c) {
+                    row_p[c * 4u + 3u] = 255u;
+                }
+            }
+        }
+        return true;
+    }
+
     uint32_t rhi_x = (uint32_t)cx0;
     uint32_t rhi_y = user_fbo ? (uint32_t)cy0 : (uint32_t)((int64_t)fb_h - cy1);
 
@@ -2180,13 +2200,24 @@ X3dStatus x3d_gl_present_readback_argb(X3dGlContext *ctx, uint32_t *dst_argb, ui
     if (ctx->context_lost) return X3D_ERR_DEVICE_LOST;
     if (!ctx->default_color_tex || !ctx->dev->ops->read_texture) return X3D_ERR_UNSUPPORTED;
 
-    x3d_gles_ensure_default_fb_cleared(ctx);
+    if (!ctx->default_fb_initialized) {
+        x3d_gles_ensure_default_fb_cleared(ctx);
+    }
     x3d_gles_flush_commands(ctx, true);
 
     uint32_t w = ctx->width;
     uint32_t h = ctx->height;
     uint32_t stride = dst_stride_px ? dst_stride_px : w;
     if (stride < w) return X3D_ERR_INVALID_ARG;
+
+    if (!mark_composited && ctx->default_fb_needs_clear && ctx->default_fb_initialized) {
+        uint32_t fill = ctx->cfg.alpha ? 0x00000000u : 0xFF000000u;
+        for (uint32_t y = 0u; y < h; ++y) {
+            uint32_t *out_row = dst_argb + (size_t)y * stride;
+            for (uint32_t x = 0u; x < w; ++x) out_row[x] = fill;
+        }
+        return X3D_OK;
+    }
 
     size_t row_bytes = (size_t)w * 4u;
     uint8_t *raw = x3d_gles_scratch(ctx, row_bytes * h);
@@ -2233,7 +2264,9 @@ X3dStatus x3d_gl_present_export_surface(X3dGlContext *ctx, X3dExternalSurfaceDes
     if (ctx->context_lost) return X3D_ERR_DEVICE_LOST;
     if (!ctx->default_color_tex || !ctx->dev->ops->export_surface) return X3D_ERR_UNSUPPORTED;
 
-    x3d_gles_ensure_default_fb_cleared(ctx);
+    if (!ctx->default_fb_initialized) {
+        x3d_gles_ensure_default_fb_cleared(ctx);
+    }
     x3d_gles_flush_commands(ctx, true);
 
     X3dStatus st = ctx->dev->ops->export_surface(ctx->dev, ctx->default_color_tex, out_surface);
