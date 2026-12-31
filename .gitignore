@@ -1,0 +1,7 @@
+.agent/
+build*
+*.o
+*.a
+*.dylib
+*.so
+.DS_Store
